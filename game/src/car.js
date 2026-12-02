@@ -1,115 +1,116 @@
-// One car's arcade physics: a velocity vector split every step into the
-// part along the nose and the part sliding sideways. Grip eats the sideways
-// part; a drift (handbrake) lowers the grip so the tail steps out, and the
-// sand off the road caps speed and grip until the car is back on asphalt.
+// One car: an arcade bicycle-ish model. Velocity is kept in world
+// space and split into forward and sideways parts each step so the
+// car can drift a little, then grip pulls the sideways part away.
 
-import { CAR, STEP } from './config.js';
-import { locate } from './track.js';
+import { ENGINE } from './config.js';
 
-/** A fresh car standing at a pose, with its track-locating state. */
-export function createCar(x, y, angle, colour, name) {
+export function makeCar(driver, pose, isPlayer) {
   return {
-    x, y, angle,
-    vx: 0, vy: 0,
-    colour, name,
-    trackIndex: -1,
-    s: 0,
-    lateral: 0,
-    onRoad: true,
-    drifting: false,
-    scrape: 0,
+    name: driver.name,
+    color: driver.color,
+    trim: driver.trim,
+    skill: driver.skill,
+    isPlayer,
+    x: pose.x,
+    y: pose.y,
+    angle: pose.heading,
+    vx: 0,
+    vy: 0,
+    steer: 0,
+    throttle: 0,
+    speed: 0,          // signed forward speed, px per second
+    offTrack: false,
+    lap: 1,
+    sector: 0,         // next timing sector expected, 0..2 then line
+    progress: 0,       // unwrapped distance for position ranking
+    lastDist: 0,
+    lapStartedAt: 0,
+    lastLapMs: null,
+    bestLapMs: null,
+    finished: false,
+    finishMs: null,
+    place: 0,
   };
 }
 
-/** Speed along the nose, signed (negative when reversing). */
 export function forwardSpeed(car) {
   return car.vx * Math.cos(car.angle) + car.vy * Math.sin(car.angle);
 }
 
-/** Total speed in world pixels per second. */
-export function speedOf(car) {
-  return Math.hypot(car.vx, car.vy);
-}
-
-/**
- * Advance one car by one fixed step. `input` is { throttle: -1..1,
- * steer: -1..1, drift: boolean }: throttle 1 is full gas, -1 is brake and
- * then reverse. Returns nothing; read scrape/drifting for effects.
- */
-export function stepCar(car, input) {
+export function stepCar(car, control, dt, surface) {
+  const eng = ENGINE;
   const fx = Math.cos(car.angle);
   const fy = Math.sin(car.angle);
-  let forward = car.vx * fx + car.vy * fy;
-  let sideX = car.vx - forward * fx;
-  let sideY = car.vy - forward * fy;
+  let fwd = car.vx * fx + car.vy * fy;
+  let sideX = car.vx - fx * fwd;
+  let sideY = car.vy - fy * fwd;
 
-  // Engine, brake and reverse act along the nose.
-  if (input.throttle > 0) {
-    forward += CAR.accel * input.throttle * STEP * (1 - Math.max(0, forward) / (CAR.maxSpeed * 1.18));
-  } else if (input.throttle < 0) {
-    if (forward > 12) forward -= CAR.brake * -input.throttle * STEP;
-    else forward += CAR.accel * 0.55 * input.throttle * STEP;
+  // Steering: less authority the faster the car already travels.
+  const authority = eng.steerRate / (1 + Math.abs(fwd) * eng.steerFade);
+  car.steer = control.steer;
+  if (Math.abs(fwd) > 4) {
+    car.angle += control.steer * authority * dt * Math.sign(fwd);
   }
-  if (forward < -CAR.reverseMax) forward = -CAR.reverseMax;
-  if (!car.onRoad && forward > CAR.offroadMaxSpeed) forward = Math.max(CAR.offroadMaxSpeed, forward - 320 * STEP);
 
-  // Drag and rolling resistance.
-  forward -= forward * CAR.drag * STEP + Math.sign(forward) * Math.min(Math.abs(forward), CAR.rollingDrag * STEP);
+  // Pedals.
+  const topHere = surface.offTrack ? eng.offroadTop : eng.topSpeed;
+  if (control.throttle > 0) {
+    fwd += eng.accel * control.throttle * dt * (1 - Math.max(0, fwd) / (topHere * 1.12));
+  }
+  if (control.brake > 0) {
+    if (fwd > 12) fwd -= eng.brake * control.brake * dt;
+    else fwd = Math.max(-eng.reverseTop, fwd - eng.accel * 0.55 * dt);
+  }
 
-  // Steering: more bite at road speeds, none standing still, wider on a drift.
-  const speedFactor = Math.min(1, Math.abs(forward) / 120) * (forward < 0 ? -1 : 1);
-  const rate = input.drift ? CAR.driftTurnRate : CAR.turnRate;
-  car.angle += input.steer * rate * speedFactor * STEP * (1 - Math.min(0.45, Math.abs(forward) / CAR.maxSpeed * 0.45));
+  // Resistance: quadratic-ish drag plus rolling resistance.
+  const dragHere = eng.drag * (surface.offTrack ? eng.offroadDrag : 1);
+  fwd -= fwd * dragHere * dt;
+  if (fwd > 0) fwd = Math.max(0, fwd - eng.rollDrag * dt);
+  if (fwd < 0) fwd = Math.min(0, fwd + eng.rollDrag * dt);
+  if (fwd > topHere) fwd = Math.max(topHere, fwd - 260 * dt);
 
-  // Grip eats the sideways slide; a drift (or the sand) lets it live.
+  // Grip eats sideways velocity; a handbrake lets it survive longer.
+  const grip = surface.offTrack ? eng.grip * 0.55 : eng.grip;
+  const keep = Math.max(0, 1 - grip * dt * (control.handbrake ? 0.35 : 1));
+  sideX *= keep;
+  sideY *= keep;
+
   const nfx = Math.cos(car.angle);
   const nfy = Math.sin(car.angle);
-  const newForward = forward;
-  let newSideX = sideX; let newSideY = sideY;
-  const grip = !car.onRoad ? CAR.offroadGrip : (input.drift ? CAR.driftGrip : CAR.grip);
-  const keep = Math.exp(-grip * STEP);
-  newSideX *= keep; newSideY *= keep;
-  car.drifting = input.drift && Math.abs(forward) > 90 && Math.hypot(newSideX, newSideY) > 26;
-
-  car.vx = newForward * nfx + newSideX;
-  car.vy = newForward * nfy + newSideY;
-  car.x += car.vx * STEP;
-  car.y += car.vy * STEP;
-
-  // Keep the car inside the world; the world's rim is a soft scrape, not a wall bounce.
-  const margin = 24;
-  car.scrape = 0;
-  if (car.x < margin) { car.x = margin; car.vx = Math.max(0, car.vx); car.scrape = 1; }
-  if (car.y < margin) { car.y = margin; car.vy = Math.max(0, car.vy); car.scrape = 1; }
-  if (car.x > 1280 - margin) { car.x = 1280 - margin; car.vx = Math.min(0, car.vx); car.scrape = 1; }
-  if (car.y > 720 - margin) { car.y = 720 - margin; car.vy = Math.min(0, car.vy); car.scrape = 1; }
-
-  const found = locate(car.x, car.y, car.trackIndex < 0 ? undefined : car.trackIndex);
-  car.trackIndex = found.index;
-  car.s = found.s;
-  car.lateral = found.lateral;
-  car.onRoad = found.onRoad;
-  return car;
+  // Rebuild velocity along the (possibly new) heading.
+  const sideAlong = sideX * nfx + sideY * nfy;
+  const sidePerpX = sideX - nfx * sideAlong;
+  const sidePerpY = sideY - nfy * sideAlong;
+  car.vx = nfx * fwd + sidePerpX;
+  car.vy = nfy * fwd + sidePerpY;
+  car.x += car.vx * dt;
+  car.y += car.vy * dt;
+  car.speed = fwd;
+  car.offTrack = surface.offTrack;
+  car.throttle = control.throttle;
 }
 
-/** Simple circle collision between two cars: they push apart and trade a little speed. */
-export function collideCars(a, b) {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const dist = Math.hypot(dx, dy);
-  const min = 30;
-  if (dist === 0 || dist >= min) return false;
-  const nx = dx / dist;
-  const ny = dy / dist;
-  const push = (min - dist) / 2;
-  a.x -= nx * push; a.y -= ny * push;
-  b.x += nx * push; b.y += ny * push;
-  const rel = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
-  if (rel < 0) {
-    const impulse = -rel * 0.42;
-    a.vx -= impulse * nx; a.vy -= impulse * ny;
-    b.vx += impulse * nx; b.vy += impulse * ny;
-    a.scrape = 1; b.scrape = 1;
+// Gentle separation so cars do not overlap: push pairs apart along the
+// line between them and trade a little speed when they touch.
+export function separateCars(cars) {
+  const minDist = 30;
+  for (let i = 0; i < cars.length; i++) {
+    for (let j = i + 1; j < cars.length; j++) {
+      const a = cars[i];
+      const b = cars[j];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 === 0 || d2 >= minDist * minDist) continue;
+      const d = Math.sqrt(d2);
+      const push = (minDist - d) / 2;
+      const ux = dx / d;
+      const uy = dy / d;
+      a.x -= ux * push; a.y -= uy * push;
+      b.x += ux * push; b.y += uy * push;
+      const damp = 0.94;
+      a.vx *= damp; a.vy *= damp;
+      b.vx *= damp; b.vy *= damp;
+    }
   }
-  return true;
 }

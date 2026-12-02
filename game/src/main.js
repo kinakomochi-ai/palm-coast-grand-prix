@@ -1,95 +1,66 @@
-// Palm Coast Grand Prix: boot, the fixed-step loop, and the wiring between
-// the race, the renderer, the input and the sound. With ?shot=<scene> in the
-// URL it instead stages one deterministic screenshot scene and draws a
-// single frame (that is how the entry's screenshots were taken).
+// Boot and the main loop. A fixed-step simulation (120 Hz physics,
+// decoupled from the display rate) keeps handling identical on every
+// machine, and the menu / countdown / racing / results flow is a
+// small state machine driven by the race object.
 
-import { BEST_KEY, FIELD, STEP } from './config.js';
-import { createRace, SCREEN_FINISHED, SCREEN_RACING, SCREEN_TITLE } from './race.js';
+import { VIEW_H, VIEW_W } from './config.js';
+import { createRace, PHASES } from './race.js';
 import { createInput } from './input.js';
 import { createAudio } from './audio.js';
-import { drawScene } from './render.js';
-import { stageShot } from './shots.js';
-import { forwardSpeed } from './car.js';
-import { CAR } from './config.js';
+import { drawMenu, drawResults, drawScene, makeCamera } from './render.js';
+import { isShotMode, runShot } from './shots.js';
+import { pointAtDistance, TRACK_LENGTH } from './track.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
-canvas.width = FIELD.width;
-canvas.height = FIELD.height;
+canvas.width = VIEW_W;
+canvas.height = VIEW_H;
 
-const params = new URLSearchParams(window.location.search);
-const shotName = params.get('shot');
+const audio = createAudio();
+const input = createInput(canvas);
+const race = createRace(audio);
+const cam = makeCamera();
 
-function loadBestEver() {
-  try {
-    const raw = window.localStorage.getItem(BEST_KEY);
-    const value = raw === null ? null : Number(raw);
-    return Number.isFinite(value) && value > 0 ? value : null;
-  } catch {
-    return null;
-  }
-}
+// Park the camera on the grid for the menu backdrop.
+const gridView = pointAtDistance(TRACK_LENGTH - 170, 0);
+cam.frame(gridView.x, gridView.y);
 
-function saveBestEver(value) {
-  try { window.localStorage.setItem(BEST_KEY, String(value)); } catch { /* private mode: the best lap just is not kept */ }
-}
-
-if (shotName) {
-  const race = stageShot(shotName);
-  drawScene(ctx, race, { message: null, messageAlpha: 0, bestEver: race.playerStanding.bestLap }, 0);
-  window.__shotReady = shotName;
+if (isShotMode()) {
+  runShot(ctx, race);
 } else {
-  const input = createInput(canvas);
-  const audio = createAudio();
-  let bestEver = loadBestEver();
-  let race = createRace((Date.now() % 90000) + 7);
-  let message = null;
-  let messageUntil = 0;
+  let last = performance.now();
   let accumulator = 0;
-  let lastStamp = performance.now();
+  const STEP = 1000 / 120;
 
-  window.addEventListener('pointerdown', () => audio.unlock(), { once: false });
-  window.addEventListener('keydown', () => audio.unlock(), { once: false });
-
-  function showMessage(text, seconds) {
-    message = text;
-    messageUntil = performance.now() / 1000 + seconds;
-  }
-
-  function drainEvents() {
-    for (const event of race.events.splice(0)) {
-      if (event === 'go') { showMessage('GO!', 0.9); audio.count(true); }
-      else if (event.startsWith('count:')) audio.count(false);
-      else if (event === 'final-lap') { showMessage('FINAL LAP', 1.6); audio.lap(); }
-      else if (event.startsWith('lap:')) { showMessage(`LAP ${event.slice(4)}`, 1.4); audio.lap(); }
-      else if (event === 'finish') { showMessage('FINISH!', 1.8); audio.finish(); }
-    }
-    const best = race.playerStanding.bestLap;
-    if (best !== null && (bestEver === null || best < bestEver)) {
-      bestEver = best;
-      saveBestEver(best);
-    }
-  }
-
-  function frame(stamp) {
-    const dt = Math.min(0.1, (stamp - lastStamp) / 1000);
-    lastStamp = stamp;
-    accumulator += dt;
-    while (accumulator >= STEP) {
-      if ((race.screen === SCREEN_TITLE || race.screen === SCREEN_FINISHED) && input.consumeStart()) {
-        race = createRace((Date.now() % 90000) + 7);
-        race.startRace();
-      }
-      race.step(input.read(race.player.x));
-      accumulator -= STEP;
-    }
-    drainEvents();
-    const now = stamp / 1000;
-    const alpha = message === null ? 0 : Math.max(0, Math.min(1, (messageUntil - now) / 0.35));
-    drawScene(ctx, race, { message, messageAlpha: alpha, bestEver }, dt);
-    const speedNorm = Math.min(1, Math.abs(forwardSpeed(race.player)) / CAR.maxSpeed);
-    audio.engine(speedNorm, race.screen === SCREEN_RACING);
+  function frame(now) {
     requestAnimationFrame(frame);
+    let delta = now - last;
+    last = now;
+    if (delta > 120) delta = 120;
+    accumulator += delta;
+
+    let startedAudio = false;
+    const anyInput = input.confirm() || input.restart();
+    if (anyInput && !startedAudio) { audio.start(); startedAudio = true; }
+    if (input.mute()) audio.toggleMute();
+
+    if (race.phase === PHASES.MENU) {
+      if (input.confirm()) race.beginCountdown(now);
+      drawMenu(ctx, race, cam);
+    } else if (race.phase === PHASES.DONE) {
+      if (input.restart() || input.confirm()) race.beginCountdown(now);
+      drawResults(ctx, race, cam);
+    } else {
+      if (input.restart()) race.beginCountdown(now);
+      while (accumulator >= STEP) {
+        race.update(now, STEP / 1000, input.control());
+        accumulator -= STEP;
+      }
+      cam.follow(race.player(), delta / 1000);
+      audio.engine(race.player().speed / 455, race.phase === PHASES.RACING);
+      drawScene(ctx, race, cam);
+    }
+    input.endFrame();
   }
   requestAnimationFrame(frame);
 }

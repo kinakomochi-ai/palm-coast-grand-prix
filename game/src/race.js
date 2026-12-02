@@ -1,192 +1,161 @@
-// The race itself: grid, countdown, laps, timing, positions and the finish.
-// A lap only counts when the car has physically visited every sector since
-// the last crossing of the start line, so cutting across the infield to the
-// line wins nothing. Places are decided by finish order, then by distance
-// covered, and the player's race ends when the player finishes.
+// Race control: the grid, the countdown, lap and sector validation,
+// live positions, timing and the finish. A lap only counts when the
+// car has crossed every sector in order before the line, so cutting
+// the hairpin across the grass cannot fake a fast lap.
 
-import { PALETTE, RACE, STEP } from './config.js';
-import { createCar, stepCar, collideCars } from './car.js';
-import { createDriver, driverInput } from './ai.js';
-import { createRandom } from './random.js';
-import { pointAt, sectorAt, trackLength } from './track.js';
+import { COUNTDOWN_MS, COUNTDOWN_STEPS, DRIVERS, FIELD_SIZE, RACE_LAPS } from './config.js';
+import { makeCar, stepCar, separateCars } from './car.js';
+import { makeBrain, aiControl } from './ai.js';
+import { locate, SECTORS, startPose, TRACK_LENGTH } from './track.js';
+import { mulberry32 } from './random.js';
 
-export const SCREEN_TITLE = 'title';
-export const SCREEN_COUNTDOWN = 'countdown';
-export const SCREEN_RACING = 'racing';
-export const SCREEN_FINISHED = 'finished';
+export const PHASES = { MENU: 'menu', COUNTDOWN: 'countdown', RACING: 'racing', DONE: 'done' };
 
-const GRID_SLOTS = [
-  { back: 34, side: -21 },
-  { back: 34, side: 21 },
-  { back: 76, side: -21 },
-  { back: 76, side: 21 },
-];
+export function createRace(audio) {
+  const rng = mulberry32(987654321);
+  const cars = [];
+  const brains = [];
+  for (let i = 0; i < FIELD_SIZE; i++) {
+    cars.push(makeCar(DRIVERS[i], startPose(i), i === 0));
+    brains.push(makeBrain(DRIVERS[i], rng));
+  }
 
-/** Per-car race bookkeeping, parallel to race.cars. */
-function createStanding(car, index) {
-  return {
-    car,
-    index,
-    lap: 1,
-    progress: 0,
-    lastS: car.s,
-    sectorsSeen: 0,
-    lapStart: 0,
-    lastLap: null,
-    bestLap: null,
-    finished: false,
-    finishTime: null,
-    place: null,
-  };
-}
-
-export function createRace(seed) {
-  const random = createRandom(seed);
-  const colours = [PALETTE.player, ...PALETTE.rivals];
-  const names = ['YOU', ...PALETTE.rivalNames];
-  const cars = GRID_SLOTS.map((slot, i) => {
-    const pose = pointAt(-slot.back, slot.side);
-    return createCar(pose.x, pose.y, pose.angle, colours[i], names[i]);
-  });
-  // Locate every parked car once so each standing starts from its true arc length.
-  for (const car of cars) stepCarIdle(car);
   const race = {
     cars,
-    drivers: cars.slice(1).map(() => createDriver(0.9 + random() * 0.14, 0.5 + random() * 0.7, random)),
-    standings: [],
-    screen: SCREEN_TITLE,
-    countdown: RACE.countdownSeconds,
-    lastCountShown: 4,
-    raceTime: 0,
-    finishDelay: 0,
-    events: [],
-    seed,
+    phase: PHASES.MENU,
+    countdownIndex: -1,
+    countdownAt: 0,
+    startedAt: 0,
+    elapsedMs: 0,
+    player,
+    standings,
+    update,
   };
-  race.standings = cars.map((car, i) => {
-    const standing = createStanding(car, i);
-    standing.progress = car.s > trackLength / 2 ? car.s - trackLength : car.s;
-    standing.lastS = car.s;
-    return standing;
-  });
-  race.player = cars[0];
-  race.playerStanding = race.standings[0];
-  race.startRace = () => {
-    if (race.screen !== SCREEN_TITLE && race.screen !== SCREEN_FINISHED) return;
-    race.screen = SCREEN_COUNTDOWN;
-    race.countdown = RACE.countdownSeconds;
-    race.lastCountShown = 4;
-  };
-  race.step = (playerInput) => stepRace(race, playerInput);
+  const playerCar = cars[0];
+
+  function player() { return playerCar; }
+
+  function reset() {
+    for (let i = 0; i < FIELD_SIZE; i++) {
+      const fresh = makeCar(DRIVERS[i], startPose(i), i === 0);
+      Object.assign(cars[i], fresh);
+    }
+    race.elapsedMs = 0;
+    race.countdownIndex = -1;
+  }
+
+  function beginCountdown(now) {
+    reset();
+    race.phase = PHASES.COUNTDOWN;
+    race.countdownIndex = 0;
+    race.countdownAt = now;
+    audio.countdown(false);
+  }
+
+  function update(now, dt, playerControl) {
+    if (race.phase === PHASES.COUNTDOWN) {
+      if (now - race.countdownAt >= COUNTDOWN_MS) {
+        race.countdownIndex += 1;
+        race.countdownAt = now;
+        if (race.countdownIndex >= COUNTDOWN_STEPS.length) {
+          race.phase = PHASES.RACING;
+          race.startedAt = now;
+          for (const car of cars) car.lapStartedAt = now;
+        } else {
+          audio.countdown(COUNTDOWN_STEPS[race.countdownIndex] === 'GO');
+        }
+      }
+      return;
+    }
+    if (race.phase !== PHASES.RACING) return;
+
+    race.elapsedMs = now - race.startedAt;
+    const raceSeconds = race.elapsedMs / 1000;
+
+    for (let i = 0; i < cars.length; i++) {
+      const car = cars[i];
+      if (car.finished) {
+        // Finished cars roll to a stop off the racing line.
+        stepCar(car, { steer: 0, throttle: 0, brake: 0.4, handbrake: false }, dt, locate(car.x, car.y, car.hint ?? 0));
+        continue;
+      }
+      const located = locate(car.x, car.y, car.hint ?? 0);
+      car.hint = located.index;
+      const control = car.isPlayer ? playerControl : aiControl(car, brains[i], located, raceSeconds);
+      stepCar(car, control, dt, located);
+      trackProgress(car, locate(car.x, car.y, located.index), now);
+    }
+    separateCars(cars);
+    rankCars(now);
+  }
+
+  function trackProgress(car, located, now) {
+    // Unwrap the centreline distance so progress never jumps backwards
+    // at the start line; sectors gate the lap itself.
+    let delta = located.dist - car.lastDist;
+    if (delta < -TRACK_LENGTH / 2) delta += TRACK_LENGTH;
+    if (delta > TRACK_LENGTH / 2) delta -= TRACK_LENGTH;
+    if (delta > 0) car.progress += delta;
+    car.lastDist = located.dist;
+
+    const idx = located.index;
+    if (car.sector < SECTORS.length) {
+      const target = SECTORS[car.sector];
+      const halfWindow = 40;
+      let gap = idx - target;
+      if (gap < -SECTORS.length) gap += 0; // indices share the sample space
+      if (Math.abs(gap) <= halfWindow || (gap > 0 && gap < 200)) car.sector += 1;
+      return;
+    }
+    // All sectors visited: crossing the line (index wraps near 0) ends the lap.
+    if (idx < 90 && car.progress > 0) {
+      completeLap(car, now);
+    }
+  }
+
+  function completeLap(car, now) {
+    const lapMs = now - car.lapStartedAt;
+    car.lastLapMs = lapMs;
+    if (!car.bestLapMs || lapMs < car.bestLapMs) car.bestLapMs = lapMs;
+    car.lap += 1;
+    car.sector = 0;
+    car.lapStartedAt = now;
+    if (car.isPlayer) audio.lap();
+    if (car.lap > RACE_LAPS) {
+      car.finished = true;
+      car.finishMs = race.elapsedMs;
+      if (car.isPlayer) {
+        audio.finish();
+        race.phase = PHASES.DONE;
+      }
+    }
+  }
+
+  function rankCars(now) {
+    const order = [...cars].sort((a, b) => {
+      if (a.finished && b.finished) return a.finishMs - b.finishMs;
+      if (a.finished) return -1;
+      if (b.finished) return 1;
+      return (b.lap - a.lap) || (b.progress - a.progress);
+    });
+    order.forEach((car, i) => { car.place = i + 1; });
+    race.finalOrder = order;
+    void now;
+  }
+
+  function standings() {
+    return race.finalOrder ?? [...cars].sort((a, b) => a.place - b.place);
+  }
+
+  race.beginCountdown = beginCountdown;
+  race.reset = reset;
   return race;
 }
 
-/** Fill a parked car's track position without moving it. */
-function stepCarIdle(car) {
-  const savedX = car.x; const savedY = car.y;
-  stepCar(car, { throttle: 0, steer: 0, drift: false });
-  car.x = savedX; car.y = savedY; car.vx = 0; car.vy = 0;
-}
-
-/** Places as they stand now: finishers by finish time, the rest by distance covered. */
-export function currentPlaces(race) {
-  return [...race.standings].sort((a, b) => {
-    if (a.finished && b.finished) return (a.finishTime ?? 0) - (b.finishTime ?? 0);
-    if (a.finished) return -1;
-    if (b.finished) return 1;
-    return b.progress - a.progress;
-  });
-}
-
-/** The player's current place, 1-based. */
-export function playerPlace(race) {
-  return currentPlaces(race).indexOf(race.playerStanding) + 1;
-}
-
-/** Advance the whole race by one fixed step. */
-function stepRace(race, playerInput) {
-  if (race.screen === SCREEN_COUNTDOWN) {
-    race.countdown -= STEP;
-    const shown = Math.max(0, Math.ceil(race.countdown));
-    if (shown !== race.lastCountShown && shown >= 1) {
-      race.lastCountShown = shown;
-      race.events.push(`count:${shown}`);
-    }
-    if (race.countdown <= 0) {
-      race.screen = SCREEN_RACING;
-      race.events.push('go');
-      for (const standing of race.standings) standing.lapStart = 0;
-    }
-    return;
-  }
-  if (race.screen !== SCREEN_RACING && race.screen !== SCREEN_FINISHED) return;
-
-  race.raceTime += STEP;
-  const inputs = race.cars.map((car, i) => {
-    if (i === 0) {
-      return race.screen === SCREEN_FINISHED ? { throttle: 0, steer: 0, drift: false } : playerInput;
-    }
-    const standing = race.standings[i];
-    if (standing.finished) return { throttle: 0.4, steer: 0, drift: false };
-    const input = driverInput(race.drivers[i - 1], car, race.cars, race.raceTime, standing.progress, race.playerStanding.progress);
-    // The rubber band as a gentle push or drag along the nose.
-    if (input.band) {
-      const push = input.band * 1500 * STEP;
-      car.vx += Math.cos(car.angle) * push;
-      car.vy += Math.sin(car.angle) * push;
-    }
-    return input;
-  });
-
-  for (let i = 0; i < race.cars.length; i += 1) stepCar(race.cars[i], inputs[i]);
-  for (let i = 0; i < race.cars.length; i += 1) {
-    for (let j = i + 1; j < race.cars.length; j += 1) collideCars(race.cars[i], race.cars[j]);
-  }
-  for (const standing of race.standings) updateStanding(race, standing);
-
-  if (race.screen === SCREEN_RACING && race.playerStanding.finished) {
-    race.finishDelay += STEP;
-    if (race.finishDelay > 1.1) {
-      race.screen = SCREEN_FINISHED;
-      race.events.push('podium');
-    }
-  }
-}
-
-/** Lap, sector and finish bookkeeping for one car after it has moved. */
-function updateStanding(race, standing) {
-  const car = standing.car;
-  let delta = car.s - standing.lastS;
-  if (delta < -trackLength / 2) delta += trackLength;
-  if (delta > trackLength / 2) delta -= trackLength;
-  standing.progress += delta;
-  standing.lastS = car.s;
-  standing.sectorsSeen |= 1 << sectorAt(car.s);
-  if (standing.finished) return;
-
-  const lapDone = Math.floor(standing.progress / trackLength);
-  const expectedLap = standing.lap; // laps completed so far is lap-1 before crossing
-  if (lapDone >= expectedLap && standing.progress >= 0) {
-    // A crossing counts only with every sector visited since the last one.
-    if (standing.sectorsSeen === (1 << 4) - 1 || standing.lap === 1 && standing.progress < trackLength) {
-      const lapTime = race.raceTime - standing.lapStart;
-      if (standing.lap >= 1 && standing.progress >= trackLength * 0.5) {
-        standing.lastLap = lapTime;
-        if (standing.bestLap === null || lapTime < standing.bestLap) standing.bestLap = lapTime;
-      }
-      standing.lap += 1;
-      standing.lapStart = race.raceTime;
-      standing.sectorsSeen = 1 << sectorAt(car.s);
-      if (standing.index === 0 && standing.lap <= RACE.laps) race.events.push(standing.lap === RACE.laps ? 'final-lap' : `lap:${standing.lap}`);
-      if (standing.lap > RACE.laps) {
-        standing.finished = true;
-        standing.finishTime = race.raceTime;
-        standing.place = race.standings.filter((s) => s.finished).length;
-        if (standing.index === 0) race.events.push('finish');
-      }
-    } else {
-      standing.sectorsSeen = 1 << sectorAt(car.s);
-      standing.lap = lapDone + 1; // resync without crediting a lap time
-      standing.lapStart = race.raceTime;
-    }
-  }
+export function formatMs(ms) {
+  if (ms === null || ms === undefined) return '--:--.---';
+  const m = Math.floor(ms / 60000);
+  const s = Math.floor((ms % 60000) / 1000);
+  const t = Math.floor(ms % 1000);
+  return `${m}:${String(s).padStart(2, '0')}.${String(t).padStart(3, '0')}`;
 }

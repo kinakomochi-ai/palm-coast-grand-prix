@@ -1,59 +1,64 @@
-// The rival drivers: each steers for a point on the centreline ahead of the
-// car, brakes for the bend after it, and lifts when a car is right in front.
-// A gentle rubber band (a little more top speed when trailing the player, a
-// little less when far ahead) keeps the field close for a whole race without
-// ever teleporting anyone.
+// Rival drivers. Each one aims at a point on the centreline ahead of
+// its car, offset toward its favourite side of the road, and lifts off
+// when the road ahead bends harder than its skill allows.
 
-import { CAR } from './config.js';
-import { curvatureAhead, pointAt, trackLength } from './track.js';
+import { ENGINE } from './config.js';
+import { pointAtDistance, TRACK_LENGTH } from './track.js';
 
-/**
- * A driver with a fixed temperament: how deep it aims into corners, how late
- * it brakes and how much its pace wanders over a lap.
- */
-export function createDriver(skill, aggression, random) {
-  return { skill, aggression, wanderPhase: random() * Math.PI * 2, wanderRate: 0.11 + random() * 0.1 };
+const wrapAngle = (a) => {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+};
+
+export function makeBrain(driver, rng) {
+  return {
+    offset: driver.offset,
+    wanderPhase: rng() * Math.PI * 2,
+    wanderSpeed: 0.14 + rng() * 0.2,
+    caution: 0.86 + rng() * 0.2,
+    reaction: 0.9 + rng() * 0.25,
+  };
 }
 
-/**
- * The input a driver gives its car this step. `car` is its car, `others` the
- * other cars (nearest first matters not), `raceTime` seconds since the start
- * and `playerProgress`/`ownProgress` the unwrapped race distances used for
- * the rubber band.
- */
-export function driverInput(driver, car, others, raceTime, ownProgress, playerProgress) {
-  const speed = Math.hypot(car.vx, car.vy);
-  const lookahead = 46 + speed * 0.62;
-  const target = pointAt(car.s + lookahead, Math.sin(raceTime * driver.wanderRate + driver.wanderPhase) * 7 * driver.aggression);
-  const dx = target.x - car.x;
-  const dy = target.y - car.y;
-  const targetAngle = Math.atan2(dy, dx);
-  let diff = targetAngle - car.angle;
-  while (diff > Math.PI) diff -= Math.PI * 2;
-  while (diff < -Math.PI) diff += Math.PI * 2;
-  const steer = Math.max(-1, Math.min(1, diff * 2.6));
+export function aiControl(car, brain, located, raceSeconds) {
+  const speed = Math.abs(car.speed);
+  const lookAhead = 84 + speed * 0.52;
+  const wander = Math.sin(raceSeconds * brain.wanderSpeed + brain.wanderPhase) * 13;
+  const targetDist = located.dist + lookAhead;
+  const target = pointAtDistance(targetDist, brain.offset + wander);
 
-  // Brake for the bend measured a little further ahead than the aim point.
-  const bend = Math.abs(curvatureAhead(car.s, lookahead + 90));
-  const bendSpeed = CAR.maxSpeed * driver.skill / (1 + bend * 3.4);
-  let throttle = 1;
-  if (speed > bendSpeed) throttle = speed > bendSpeed + 55 ? -1 : 0;
+  const toTarget = Math.atan2(target.y - car.y, target.x - car.x);
+  const err = wrapAngle(toTarget - car.angle);
+  const steer = Math.max(-1, Math.min(1, err * 2.3));
 
-  // Lift rather than rear-end a car genuinely ahead in the same lane (a car
-  // alongside on the grid must not count, or the whole field deadlocks).
-  const fx = Math.cos(car.angle);
-  const fy = Math.sin(car.angle);
-  for (const other of others) {
-    if (other === car) continue;
-    const relX = other.x - car.x;
-    const relY = other.y - car.y;
-    const ahead = relX * fx + relY * fy;
-    const side = -relX * fy + relY * fx;
-    if (ahead > 6 && ahead < 56 && Math.abs(side) < 24 && throttle > 0) throttle = 0;
+  // Corner speed: sample the sharpest curvature in the next stretch
+  // and brake for it early when it beats what the driver dares.
+  let worst = 0;
+  for (let k = 0; k < 5; k++) {
+    const ahead = pointAtDistance(located.dist + 60 + k * 55, 0);
+    worst = Math.max(worst, Math.abs(aheadCurve(ahead.index)));
   }
+  const cornerTop = Math.min(ENGINE.topSpeed, 118 / Math.max(0.055, worst) * brain.caution);
+  const goalTop = ENGINE.topSpeed * car.skill * brain.reaction;
 
-  // Rubber band against the player's progress, capped so it never feels rigged.
-  const behind = playerProgress - ownProgress;
-  const band = Math.max(-0.06, Math.min(0.09, behind / trackLength * 0.09));
-  return { throttle, steer, drift: Math.abs(diff) > 0.62 && speed > 190, band };
+  let throttle = 0;
+  let brake = 0;
+  const wanted = Math.min(goalTop, cornerTop);
+  if (car.speed < wanted - 8) throttle = 1;
+  else if (car.speed > wanted + 26) brake = 0.85;
+  else throttle = 0.35;
+
+  // A car that ended up facing the scenery just drives out of it.
+  if (Math.abs(err) > 2.4 && speed < 60) {
+    throttle = 0.7;
+  }
+  return { steer, throttle, brake, handbrake: false };
 }
+
+import { sampleAt } from './track.js';
+function aheadCurve(index) {
+  return sampleAt(index).curve;
+}
+
+export const aiTrackLength = TRACK_LENGTH;
