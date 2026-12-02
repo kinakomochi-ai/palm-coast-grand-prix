@@ -5,15 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Palm Coast Grand Prix</title>
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #24401f; }
-  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; object-fit: contain; }
-  /* Read aloud, never shown: the status line screen readers announce. */
-  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  html, body { margin: 0; padding: 0; background: #0b141b; height: 100%; }
+  body { display: grid; place-items: center; font-family: system-ui, sans-serif; }
+  canvas { width: min(96vw, 960px); height: auto; border-radius: 10px;
+           box-shadow: 0 18px 60px rgba(0,0,0,.55); background: #79a85b; }
 </style>
 </head>
 <body>
-<canvas id="game" aria-label="Palm Coast Grand Prix: a top-down circuit race. Drive with the arrow keys or WASD, hold space to drift, click to start."></canvas>
-<p id="status" role="status" aria-live="polite">Palm Coast Grand Prix. Three laps, four cars, one chequered flag.</p>
+<canvas id="game" width="960" height="720"></canvas>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>
